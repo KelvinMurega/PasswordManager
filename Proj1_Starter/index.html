@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Password Manager Demo</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f4f6fb; margin: 0; padding: 0; }
+    .container { max-width: 400px; margin: 40px auto; background: #fff; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); padding: 24px; }
+    h1 { text-align: center; color: #333; }
+    form { display: flex; flex-direction: column; gap: 12px; }
+    input, button { padding: 10px; border-radius: 4px; border: 1px solid #ccc; }
+    button { background: #4f8cff; color: #fff; border: none; cursor: pointer; transition: background 0.2s; }
+    button:hover { background: #2563eb; }
+    .password-list { margin-top: 24px; }
+    .password-item { background: #f0f4fa; padding: 10px; border-radius: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+    .label { font-weight: bold; }
+    .value { font-family: monospace; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Password Manager</h1>
+    <form id="addPasswordForm">
+      <input type="text" id="site" placeholder="Site/Service" required />
+      <input type="text" id="username" placeholder="Username" required />
+      <input type="password" id="password" placeholder="Password" required />
+      <button type="submit">Add Password</button>
+    </form>
+    <div class="password-list" id="passwordList">
+      <!-- Passwords will appear here -->
+    </div>
+    <h3>Encrypted Data (localStorage)</h3>
+    <pre id="encryptedData" style="background:#f8f8f8; padding:10px; border-radius:4px; font-size:12px; overflow-x:auto;"></pre>
+    <button id="downloadDbBtn" style="margin-top:10px;">Download Encrypted Database</button>
+  </div>
+  <script>
+        // Download encrypted database as a file
+        document.getElementById('downloadDbBtn').onclick = function() {
+          const enc = localStorage.getItem(STORAGE_KEY) || '';
+          const blob = new Blob([enc], { type: 'application/json' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'passwords.db.json';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        };
+    // --- Simple AES-GCM encryption/decryption using Web Crypto API ---
+    const form = document.getElementById('addPasswordForm');
+    const passwordList = document.getElementById('passwordList');
+    const encryptedDataPre = document.getElementById('encryptedData');
+    const STORAGE_KEY = 'passwords_encrypted';
+    const ENC_KEY = 'demo-password-key-123'; // For demo only! In real apps, use a secure key.
+
+    // Helper: Convert string to ArrayBuffer
+    function str2ab(str) {
+      return new TextEncoder().encode(str);
+    }
+    // Helper: Convert ArrayBuffer to base64
+    function ab2b64(buf) {
+      return btoa(String.fromCharCode(...new Uint8Array(buf)));
+    }
+    // Helper: Convert base64 to ArrayBuffer
+    function b642ab(b64) {
+      return Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    }
+
+    // Generate a CryptoKey from a passphrase
+    async function getKey() {
+      return await window.crypto.subtle.importKey(
+        'raw', str2ab(ENC_KEY), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']
+      );
+    }
+
+    // Encrypt data (returns base64 string)
+    async function encryptData(data) {
+      const iv = window.crypto.getRandomValues(new Uint8Array(12));
+      const key = await getKey();
+      const enc = await window.crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv },
+        key,
+        str2ab(JSON.stringify(data))
+      );
+      // Store iv + ciphertext as base64
+      return ab2b64(iv) + ':' + ab2b64(enc);
+    }
+
+    // Decrypt data (from base64 string)
+    async function decryptData(encStr) {
+      if (!encStr) return [];
+      const [ivB64, dataB64] = encStr.split(':');
+      const iv = b642ab(ivB64);
+      const data = b642ab(dataB64);
+      const key = await getKey();
+      try {
+        const dec = await window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv },
+          key,
+          data
+        );
+        return JSON.parse(new TextDecoder().decode(dec));
+      } catch {
+        return [];
+      }
+    }
+
+    // Save encrypted passwords to localStorage
+    async function savePasswords(passwords) {
+      const enc = await encryptData(passwords);
+      localStorage.setItem(STORAGE_KEY, enc);
+      showEncrypted();
+    }
+
+    // Load and decrypt passwords from localStorage
+    async function loadPasswords() {
+      const enc = localStorage.getItem(STORAGE_KEY);
+      return await decryptData(enc);
+    }
+
+    // Show encrypted data
+    function showEncrypted() {
+      const enc = localStorage.getItem(STORAGE_KEY) || '';
+      encryptedDataPre.textContent = enc;
+    }
+
+    // Render passwords to UI
+    async function renderPasswords() {
+      const passwords = await loadPasswords();
+      passwordList.innerHTML = '';
+      passwords.forEach((entry, idx) => {
+        const div = document.createElement('div');
+        div.className = 'password-item';
+        div.innerHTML = `
+          <span class="label">${entry.site}</span>
+          <span class="value">${entry.username} / ${entry.password}</span>
+          <button onclick="deletePassword(${idx})">Delete</button>
+        `;
+        passwordList.appendChild(div);
+      });
+      showEncrypted();
+    }
+
+    // Add password
+    form.addEventListener('submit', async function(e) {
+      e.preventDefault();
+      const site = document.getElementById('site').value;
+      const username = document.getElementById('username').value;
+      const password = document.getElementById('password').value;
+      const passwords = await loadPasswords();
+      passwords.push({ site, username, password });
+      await savePasswords(passwords);
+      await renderPasswords();
+      form.reset();
+    });
+
+    // Delete password
+    window.deletePassword = async function(idx) {
+      const passwords = await loadPasswords();
+      passwords.splice(idx, 1);
+      await savePasswords(passwords);
+      await renderPasswords();
+    }
+
+    // On page load
+    renderPasswords();
+  </script>
+</body>
+</html>

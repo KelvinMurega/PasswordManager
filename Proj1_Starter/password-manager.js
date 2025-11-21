@@ -2,15 +2,15 @@
 
 /********* External Imports ********/
 
+const crypto = require('crypto');
 const {
-  subtle,
   stringToBuffer,
   bufferToString,
   encodeBuffer,
   decodeBuffer,
   getRandomBytes,
-  HMACtoAESKey,    // Using the function from lib.js
-  HMACtoHMACKey   // Using the function from lib.js
+  HMACtoAESKey,
+  HMACtoHMACKey
 } = require('./lib');
 
 /********* Constants ********/
@@ -29,32 +29,8 @@ const PASSWORD_VERIFIER_CONSTANT = "password-verifier"; // constant string for p
  * @returns {Promise<CryptoKey>} The master key
  */
 async function deriveMasterKey(password, salt) {
-  const passwordKey = await subtle.importKey(
-    'raw',
-    stringToBuffer(password),
-    'PBKDF2',
-    false,
-    ['deriveKey'] //
-  );
-
-  const masterKey = await subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: salt,
-      iterations: PBKDF2_ITERATIONS, //
-      hash: 'SHA-256' //
-    },
-    passwordKey,
-    {
-      name: 'HMAC',
-      hash: 'SHA-256',
-      length: 256
-    },
-    true, // We set this to 'true' so we can export/use it
-    ['sign'] // This key will be used as a PRF to derive sub-keys
-  );
-
-  return masterKey;
+  // Returns a Buffer (32 bytes for SHA-256)
+  return crypto.pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, 32, 'sha256');
 }
 
 /**
@@ -63,9 +39,8 @@ async function deriveMasterKey(password, salt) {
  * @returns {Promise<string>} Base64 encoded hash
  */
 async function computeSHA256(data) {
-  const dataBuffer = stringToBuffer(data);
-  const hashBuffer = await subtle.digest('SHA-256', dataBuffer);
-  return encodeBuffer(hashBuffer);
+  const hash = crypto.createHash('sha256').update(data).digest();
+  return encodeBuffer(hash);
 }
 
 /**
@@ -75,9 +50,9 @@ async function computeSHA256(data) {
  * @returns {Promise<string>} Base64 encoded HMAC
  */
 async function computeHMAC(key, data) {
-  const dataBuffer = stringToBuffer(data);
-  const hmacBuffer = await subtle.sign('HMAC', key, dataBuffer);
-  return encodeBuffer(hmacBuffer);
+  // key: Buffer, data: string
+  const hmac = crypto.createHmac('sha256', key).update(data).digest();
+  return encodeBuffer(hmac);
 }
 
 /********* Implementation ********/
@@ -120,8 +95,8 @@ class Keychain {
     const masterKey = await deriveMasterKey(password, salt); //
     
     // Derive sub-keys from master key using HMAC-as-a-PRF
-    const aesKey = await HMACtoAESKey(masterKey, "aes-key-for-gcm");
-    const hmacKey = await HMACtoHMACKey(masterKey, "hmac-key-for-domains");
+    const aesKey = HMACtoAESKey(masterKey, "aes-key-for-gcm");
+    const hmacKey = HMACtoHMACKey(masterKey, "hmac-key-for-domains");
     
     // Create a new Keychain with empty KVS
     const kvs = {};
@@ -160,8 +135,8 @@ class Keychain {
     
     // 4. Re-derive keys using the same process as init
     const masterKey = await deriveMasterKey(password, salt);
-    const aesKey = await HMACtoAESKey(masterKey, "aes-key-for-gcm");
-    const hmacKey = await HMACtoHMACKey(masterKey, "hmac-key-for-domains");
+    const aesKey = HMACtoAESKey(masterKey, "aes-key-for-gcm");
+    const hmacKey = HMACtoHMACKey(masterKey, "hmac-key-for-domains");
     
     // 5. Verify password by re-computing password verifier and comparing
     const computedPasswordVerifier = await computeHMAC(hmacKey, PASSWORD_VERIFIER_CONSTANT);
@@ -222,30 +197,21 @@ class Keychain {
     const ciphertext = decodeBuffer(encryptedObj.ciphertext);
     
     // 4. Create the AAD using the plaintext domain name.
-    // This MUST be the same as the AAD used during encryption.
-    const aad = stringToBuffer(name); //
-
+    const aad = stringToBuffer(name);
     try {
-      // 5. Decrypt the value using AES-GCM
-      const decryptedBuffer = await subtle.decrypt(
-        {
-          name: 'AES-GCM',
-          iv: iv,
-          additionalData: aad // <-- Verifies AAD, preventing swap attacks
-        },
-        this.secrets.aesKey,
-        ciphertext
-      );
-      
-      // 6. Convert decrypted buffer back to string and un-pad
-      const paddedPassword = bufferToString(decryptedBuffer);
-      const password = paddedPassword.replace(/\0/g, ''); // <-- Removes all null padding
-      
+      // Node.js AES-GCM expects tag to be last 16 bytes of ciphertext
+      const tag = ciphertext.slice(ciphertext.length - 16);
+      const encText = ciphertext.slice(0, ciphertext.length - 16);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', this.secrets.aesKey, iv);
+      decipher.setAAD(aad);
+      decipher.setAuthTag(tag);
+      let decrypted = decipher.update(encText);
+      decrypted = Buffer.concat([decrypted, decipher.final()]);
+      const paddedPassword = bufferToString(decrypted);
+      const password = paddedPassword.replace(/\0/g, '');
       return password;
-
     } catch (error) {
-      // 7. If decryption fails, the data was tampered with (e.g., swap attack)
-      throw new Error("Decryption failed: data may have been tampered with!"); //
+      throw new Error("Decryption failed: data may have been tampered with!");
     }
   };
 
@@ -257,37 +223,21 @@ class Keychain {
   * Return Type: void
   */
   async set(name, value) {
-    // 1. Hash the domain name using HMAC to create the key for KVS
-    const hashedDomain = await computeHMAC(this.secrets.hmacKey, name); //
-    
-    // 2. Pad the password to a fixed length to hide length information
-    const paddedValue = value.padEnd(MAX_PASSWORD_LENGTH, '\0'); //
+    const hashedDomain = await computeHMAC(this.secrets.hmacKey, name);
+    const paddedValue = value.padEnd(MAX_PASSWORD_LENGTH, '\0');
     const valueBuffer = stringToBuffer(paddedValue);
-    
-    // 3. Generate a random IV (12 bytes for AES-GCM)
     const iv = getRandomBytes(12);
-    
-    // 4. Create AAD from the plaintext domain name for swap attack defense
     const aad = stringToBuffer(name);
-    
-    // 5. Encrypt the *padded* value using AES-GCM
-    const ciphertext = await subtle.encrypt(
-      {
-        name: 'AES-GCM',
-        iv: iv,
-        additionalData: aad // <-- This binds the ciphertext to the domain name
-      },
-      this.secrets.aesKey,
-      valueBuffer
-    );
-    
-    // 6. Store IV and ciphertext as Base64 strings in a JSON object
+    const cipher = crypto.createCipheriv('aes-256-gcm', this.secrets.aesKey, iv);
+    cipher.setAAD(aad);
+    let encrypted = cipher.update(valueBuffer);
+    encrypted = Buffer.concat([encrypted, cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const ciphertext = Buffer.concat([encrypted, tag]);
     const encryptedData = JSON.stringify({
       iv: encodeBuffer(iv),
       ciphertext: encodeBuffer(ciphertext)
     });
-    
-    // 7. Store in KVS using hashed domain as key
     this.data.kvs[hashedDomain] = encryptedData;
   };
 
